@@ -3,4 +3,4 @@ pandas
 plotly
 understat
 aiohttp
-pip install beautifulsoup4
+beautifulsoup4
