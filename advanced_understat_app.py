@@ -437,4 +437,7 @@ else:
                 "goals",
                 "xG",
                 "shots",
-                "ass
+                "assists",
+                "xA",
+                "key_passes",
+            ]
