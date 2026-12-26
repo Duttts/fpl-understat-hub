@@ -1,8 +1,7 @@
 import asyncio
-import json
+import os
 
 import aiohttp
-from bs4 import BeautifulSoup
 import pandas as pd
 import plotly.express as px
 import streamlit as st
@@ -16,17 +15,26 @@ st.set_page_config(
 
 st.title("📊 Recent Form Hub")
 st.markdown(
-    "Analyze underlying player metrics, shot maps, and team stats strictly"
-    " based on **each team's last N completed matches**."
+    "Analyze **per-player shot volume, inside-vs-outside-the-box attempts**, "
+    "and team form based on **each team's last N completed matches** via PitchAPI."
 )
 
-# --- 2. SEASON SELECTOR & SLIDER ---
+# --- 2. SIDEBAR CONFIG ---
 CURRENT_SEASON_START = 2026
+API_BASE = "https://api.pitchapi.dev/v1"
+
+env_key = os.getenv("PITCHAPI_API_KEY", "")
+api_key = st.sidebar.text_input(
+    "PitchAPI Key (X-API-KEY)",
+    value=env_key,
+    type="password",
+    help="Set PITCHAPI_API_KEY in your environment or paste your pk_live_ key here.",
+)
 
 selected_season = st.sidebar.selectbox(
     "Select Season",
     options=[2026, 2025, 2024, 2023],
-    format_func=lambda x: f"{x}/{x+1}",
+    format_func=lambda x: f"{x}/{x + 1}",
     index=0,
 )
 gw_window = st.sidebar.slider(
@@ -34,43 +42,17 @@ gw_window = st.sidebar.slider(
     min_value=3,
     max_value=10,
     value=5,
-    help=(
-        "Filters player stats, shot maps, and team stats to only include data"
-        " from each team's last N matches."
-    ),
+    help="Filters matches to each team's last N completed Premier League games.",
+)
+league_id_override = st.sidebar.text_input(
+    "Optional League ID Override",
+    value="",
+    placeholder="Auto-detect Premier League",
 )
 
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "en-GB,en;q=0.9",
-}
 
-
-# --- SAFE ACCESSOR & HELPER FUNCTIONS ---
-def safe_get(obj, *keys, default=None):
-    """Safely traverse nested dicts even when an intermediate value is None."""
-    cur = obj
-    for key in keys:
-        if not isinstance(cur, dict):
-            return default
-        cur = cur.get(key)
-        if cur is None:
-            return default
-    return cur
-
-
-def safe_list(obj, *keys):
-    """Safely traverse nested dicts and guarantee a list return."""
-    val = safe_get(obj, *keys, default=[])
-    return val if isinstance(val, list) else []
-
-
+# --- HELPERS ---
 def run_async(coro):
-    """Run an async coroutine safely whether or not an event loop is already active."""
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
@@ -85,359 +67,330 @@ def run_async(coro):
     return asyncio.run(coro)
 
 
-def map_position_category(raw_pos):
-    if not isinstance(raw_pos, str):
-        return ["Other"]
-    categories = set()
-    if "D" in raw_pos:
-        categories.add("Defense")
-    if "M" in raw_pos:
-        categories.add("Midfield")
-    if "F" in raw_pos:
-        categories.add("Forward")
-    if "GK" in raw_pos:
-        categories.add("Goalkeeper")
-    return list(categories) if categories else ["Other"]
-
-
-def classify_shot_zone(x, y):
-    """Classifies normalized X (0 to 1) and Y (0 to 1) coordinates into zones."""
+def classify_shot_zone(x: float, y: float) -> str:
+    """Classifies normalized X (0..1) and Y (0..1) on a 105x68 pitch."""
     if x >= 0.94 and 0.37 <= y <= 0.63:
         return "Six-Yard Box"
-    elif x >= 0.83 and 0.21 <= y <= 0.79:
+    if x >= 0.83 and 0.21 <= y <= 0.79:
         return "Penalty Area"
-    else:
-        return "Outside Box"
+    return "Outside Box"
 
 
-def extract_next_data(html: str) -> dict:
-    if not html:
-        return {}
-    soup = BeautifulSoup(html, "html.parser")
-    script = soup.find("script", id="__NEXT_DATA__")
-    if not script or not script.string:
-        return {}
-    try:
-        parsed = json.loads(script.string)
-    except json.JSONDecodeError:
-        return {}
-    if not isinstance(parsed, dict):
-        return {}
-    page_props = safe_get(parsed, "props", "pageProps", default={})
-    return page_props if isinstance(page_props, dict) else {}
+def _unwrap_data(payload: dict):
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("error"):
+        return None
+    return payload.get("data")
 
 
-async def fetch_html(
-    session: aiohttp.ClientSession, url: str, sem: asyncio.Semaphore
-) -> tuple[int, str]:
-    async with sem:
-        async with session.get(url, headers=HEADERS) as resp:
-            text = await resp.text()
-            return resp.status, text
+def _extract_shots_list(shots_data) -> list[dict]:
+    """Handles PitchAPI's data.periods[].shots envelope defensively."""
+    if isinstance(shots_data, list):
+        return [s for s in shots_data if isinstance(s, dict)]
+    if not isinstance(shots_data, dict):
+        return []
+    if isinstance(shots_data.get("shots"), list):
+        return [s for s in shots_data["shots"] if isinstance(s, dict)]
+
+    out = []
+    for period in shots_data.get("periods") or []:
+        if isinstance(period, dict) and isinstance(period.get("shots"), list):
+            out.extend(s for s in period["shots"] if isinstance(s, dict))
+    return out
 
 
-# --- ASYNC FETCHERS ---
-async def fetch_recent_league_data_with_shots(
-    season_year, recent_matches_count=5
+async def fetch_json(
+    session: aiohttp.ClientSession,
+    path: str,
+    headers: dict,
+    sem: asyncio.Semaphore,
+    params: dict | None = None,
 ):
-    base_url = "https://www.fotmob.com/leagues/47/table/premier-league"
-    if season_year == CURRENT_SEASON_START:
-        league_url = base_url
-    else:
-        league_url = f"{base_url}?season={season_year}-{season_year + 1}"
+    url = f"{API_BASE}{path}"
+    async with sem:
+        async with session.get(url, headers=headers, params=params) as resp:
+            try:
+                body = await resp.json()
+            except Exception:
+                body = None
+            return resp.status, body
 
-    timeout = aiohttp.ClientTimeout(total=20, connect=8, sock_read=12)
-    connector = aiohttp.TCPConnector(limit=6)
-    sem = asyncio.Semaphore(5)
 
-    async with aiohttp.ClientSession(
-        connector=connector, timeout=timeout
-    ) as session:
-        # 1. Fetch league fixtures
-        status_code, league_html = await fetch_html(session, league_url, sem)
-        if status_code != 200:
-            return {"_error": f"FotMob returned HTTP {status_code} for {league_url}"}
+async def resolve_premier_league_id(
+    session: aiohttp.ClientSession, headers: dict, sem: asyncio.Semaphore
+) -> str | None:
+    status, body = await fetch_json(session, "/leagues", headers, sem)
+    if status != 200:
+        return None
+    data = _unwrap_data(body)
+    leagues = data.get("leagues") if isinstance(data, dict) else data
+    if not isinstance(leagues, list):
+        return None
 
-        page_props = extract_next_data(league_html)
-        if not page_props:
+    for lg in leagues:
+        if not isinstance(lg, dict):
+            continue
+        name = str(lg.get("name") or "").lower()
+        country = str(lg.get("country") or "").lower()
+        if "premier league" in name and ("england" in country or not country):
+            return str(lg.get("id"))
+    return None
+
+
+async def fetch_recent_pitchapi_data(
+    api_key_val: str,
+    season_year: int,
+    recent_matches_count: int = 5,
+    override_league_id: str = "",
+):
+    if not api_key_val.strip():
+        return {"_error": "Missing PitchAPI key. Enter it in the sidebar or PITCHAPI_API_KEY."}
+
+    headers = {
+        "X-API-KEY": api_key_val.strip(),
+        "Accept": "application/json",
+    }
+    timeout = aiohttp.ClientTimeout(total=25, connect=8, sock_read=15)
+    connector = aiohttp.TCPConnector(limit=8)
+    sem = asyncio.Semaphore(6)
+
+    async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+        league_id = override_league_id.strip() or await resolve_premier_league_id(
+            session, headers, sem
+        )
+        if not league_id:
             return {
-                "_error": "Could not find __NEXT_DATA__ in league HTML (possible bot challenge)."
+                "_error": "Could not auto-detect Premier League ID from /v1/leagues. Enter it in the sidebar."
             }
 
-        matches_raw = safe_list(page_props, "fixtures", "allMatches") or safe_list(
-            page_props, "matches", "allMatches"
+        season_str = f"{season_year}/{season_year + 1}"
+        status, body = await fetch_json(
+            session,
+            f"/leagues/{league_id}/matches",
+            headers,
+            sem,
+            params={"season": season_str, "status": "played"},
         )
+        if status != 200:
+            return {"_error": f"PitchAPI matches request failed (HTTP {status})."}
 
-        finished = []
+        data = _unwrap_data(body)
+        matches_raw = data.get("matches") if isinstance(data, dict) else data
+        if not isinstance(matches_raw, list) or not matches_raw:
+            return {"_error": f"No played matches returned for {season_str}."}
+
+        fixtures = []
         for m in matches_raw:
-            if not isinstance(m, dict):
+            if not isinstance(m, dict) or not m.get("id"):
                 continue
-            if safe_get(m, "status", "finished"):
-                home_name = safe_get(m, "home", "name")
-                away_name = safe_get(m, "away", "name")
-                page_url = m.get("pageUrl")
-                if m.get("id") and page_url and home_name and away_name:
-                    finished.append({
-                        "id": str(m["id"]),
-                        "pageUrl": (
-                            f"https://www.fotmob.com{page_url}"
-                            if str(page_url).startswith("/")
-                            else str(page_url)
-                        ),
-                        "datetime": safe_get(m, "status", "utcTime"),
-                        "home_team": home_name,
-                        "away_team": away_name,
-                    })
+            home_obj = m.get("home_team") or m.get("home") or {}
+            away_obj = m.get("away_team") or m.get("away") or {}
+            home_name = home_obj.get("name") if isinstance(home_obj, dict) else str(home_obj)
+            away_name = away_obj.get("name") if isinstance(away_obj, dict) else str(away_obj)
+            if not home_name or not away_name:
+                continue
+            fixtures.append({
+                "id": str(m["id"]),
+                "datetime": m.get("time_utc") or m.get("date"),
+                "home_team": home_name,
+                "away_team": away_name,
+                "home_goals": float(m.get("score_home") or 0),
+                "away_goals": float(m.get("score_away") or 0),
+            })
 
-        if not finished:
-            return {
-                "_error": f"No finished fixtures found for season {season_year}/{season_year + 1}."
-            }
+        if not fixtures:
+            return {"_error": "Could not parse team names from match fixtures."}
 
-        df_fixtures = pd.DataFrame(finished)
-        df_fixtures["datetime"] = pd.to_datetime(
-            df_fixtures["datetime"], errors="coerce"
-        )
-        df_fixtures = df_fixtures.sort_values("datetime")
+        df_fix = pd.DataFrame(fixtures)
+        df_fix["datetime"] = pd.to_datetime(df_fix["datetime"], errors="coerce")
+        df_fix = df_fix.sort_values("datetime")
 
-        # 2. Identify only the last N finished matches per team
-        all_teams = set(df_fixtures["home_team"]).union(
-            set(df_fixtures["away_team"])
-        )
-        recent_match_urls = {}
+        all_teams = set(df_fix["home_team"]).union(set(df_fix["away_team"]))
+        recent_match_ids = set()
         team_last_n_ids = {}
 
         for team in all_teams:
-            tm = df_fixtures[
-                (df_fixtures["home_team"] == team)
-                | (df_fixtures["away_team"] == team)
+            tm = df_fix[
+                (df_fix["home_team"] == team) | (df_fix["away_team"] == team)
             ].tail(recent_matches_count)
-            team_last_n_ids[team] = tm["id"].tolist()
-            for _, r in tm.iterrows():
-                recent_match_urls[r["id"]] = r["pageUrl"]
+            ids = tm["id"].tolist()
+            team_last_n_ids[team] = ids
+            recent_match_ids.update(ids)
 
-        # 3. Fetch those recent match pages concurrently
-        match_ids = list(recent_match_urls.keys())
-        html_tasks = [
-            fetch_html(session, recent_match_urls[mid], sem)
-            for mid in match_ids
+        match_lookup = df_fix.set_index("id").to_dict("index")
+        ordered_ids = sorted(recent_match_ids)
+
+        shot_tasks = [
+            fetch_json(session, f"/matches/{mid}/shots", headers, sem)
+            for mid in ordered_ids
         ]
-        html_results = await asyncio.gather(*html_tasks, return_exceptions=True)
+        shot_results = await asyncio.gather(*shot_tasks, return_exceptions=True)
 
-        match_records = {}
-        players_agg = {}
-        all_player_shots = {}
+        shot_rows = []
+        player_agg = {}
 
-        for mid, res in zip(match_ids, html_results):
+        for mid, res in zip(ordered_ids, shot_results):
             if isinstance(res, Exception) or not isinstance(res, tuple):
                 continue
-            m_status, html = res
-            if m_status != 200 or not isinstance(html, str):
+            m_status, m_body = res
+            if m_status != 200:
                 continue
 
-            m_props = extract_next_data(html)
-            if not m_props:
-                continue
+            shots = _extract_shots_list(_unwrap_data(m_body))
+            meta = match_lookup.get(mid, {})
 
-            general = safe_get(m_props, "general", default={})
-            header = safe_get(m_props, "header", default={})
-            content = safe_get(m_props, "content", default={})
+            for s in shots:
+                player_obj = s.get("player") if isinstance(s.get("player"), dict) else {}
+                team_obj = s.get("team") if isinstance(s.get("team"), dict) else {}
 
-            h_team = safe_get(general, "homeTeam", "name", default="")
-            a_team = safe_get(general, "awayTeam", "name", default="")
-            h_id = safe_get(general, "homeTeam", "id")
+                pid = str(s.get("player_id") or player_obj.get("id") or "")
+                pname = str(s.get("player_name") or player_obj.get("name") or "Unknown")
+                tname = str(s.get("team_name") or team_obj.get("name") or "")
 
-            teams_header = safe_list(header, "teams")
-            h_goals = (
-                safe_get(teams_header[0], "score", default=0)
-                if len(teams_header) > 0
-                else 0
-            )
-            a_goals = (
-                safe_get(teams_header[1], "score", default=0)
-                if len(teams_header) > 1
-                else 0
-            )
+                raw_x = float(s.get("x") or 0.0)
+                raw_y = float(s.get("y") or 0.0)
+                norm_x = round(raw_x / 105.0, 4)
+                norm_y = round(raw_y / 68.0, 4)
+                zone = classify_shot_zone(norm_x, norm_y)
+                in_box = zone != "Outside Box"
 
-            # Extract team xG from top stats
-            h_xg, a_xg = 0.0, 0.0
-            for group in safe_list(content, "stats", "Periods", "All", "stats"):
-                for item in safe_list(group, "stats"):
-                    if isinstance(item, dict) and item.get("key") == "expected_goals":
-                        vals = item.get("stats")
-                        if isinstance(vals, list) and len(vals) >= 2:
-                            h_xg = float(vals[0] or 0)
-                            a_xg = float(vals[1] or 0)
+                xg = float(s.get("xg") or s.get("expected_goals") or 0.0)
+                event_type = str(s.get("outcome") or s.get("event_type") or s.get("result") or "")
+                is_goal = event_type.lower() == "goal"
 
-            match_records[mid] = {
-                "id": mid,
-                "datetime": safe_get(general, "matchTimeUTCDate"),
-                "h_team": h_team,
-                "a_team": a_team,
-                "h_goals": float(h_goals or 0),
-                "a_goals": float(a_goals or 0),
-                "h_xg": h_xg,
-                "a_xg": a_xg,
-            }
-
-            # Extract shots (normalize 105x68 pitch to 0-1 scale)
-            for s in safe_list(content, "shotmap", "shots"):
-                if not isinstance(s, dict):
-                    continue
-                pid = str(s.get("playerId") or "")
-                if not pid:
-                    continue
-                norm_x = round(float(s.get("x") or 0) / 105.0, 4)
-                norm_y = round(float(s.get("y") or 0) / 68.0, 4)
-                event_type = str(s.get("eventType") or "")
-                result_label = "Goal" if event_type == "Goal" else event_type
-
-                all_player_shots.setdefault(pid, []).append({
-                    "id": str(s.get("id") or ""),
+                shot_rows.append({
+                    "shot_id": str(s.get("id") or ""),
                     "match_id": mid,
-                    "season": season_year,
+                    "player_id": pid,
+                    "player_name": pname,
+                    "team": tname,
                     "X": norm_x,
                     "Y": norm_y,
-                    "zone": classify_shot_zone(norm_x, norm_y),
-                    "xG": float(s.get("expectedGoals") or 0),
-                    "result": result_label,
-                    "minute": s.get("min") or 0,
-                    "shotType": s.get("shotType") or "Unknown",
-                    "situation": s.get("situation") or "OpenPlay",
-                    "date": str(safe_get(general, "matchTimeUTCDate", default=""))[:10],
+                    "zone": zone,
+                    "in_box": in_box,
+                    "xG": xg,
+                    "result": "Goal" if is_goal else (event_type or "Shot"),
+                    "minute": s.get("minute") or 0,
+                    "date": str(meta.get("datetime") or "")[:10],
                 })
 
-            # Extract per-player match stats
-            player_stats = safe_get(content, "playerStats", default={})
-            if isinstance(player_stats, dict):
-                for pid, pdata in player_stats.items():
-                    if not isinstance(pdata, dict):
-                        continue
-                    pid = str(pid)
-                    team_name = h_team if pdata.get("teamId") == h_id else a_team
-                    pos_raw = str(pdata.get("positionStringShort") or "M")
-                    pos_mapped = (
-                        "GK"
-                        if "GK" in pos_raw
-                        else (
-                            "D"
-                            if any(k in pos_raw for k in ["B", "CB", "WB"])
-                            else (
-                                "F"
-                                if any(
-                                    k in pos_raw for k in ["ST", "CF", "LW", "RW", "FW"]
-                                )
-                                else "M"
-                            )
-                        )
-                    )
+                key = pid or pname
+                entry = player_agg.setdefault(
+                    key,
+                    {
+                        "player_id": pid,
+                        "player_name": pname,
+                        "team": tname,
+                        "matches_with_shots": set(),
+                        "shots": 0,
+                        "shots_in_box": 0,
+                        "shots_outside_box": 0,
+                        "goals": 0,
+                        "xG": 0.0,
+                    },
+                )
+                if tname and not entry["team"]:
+                    entry["team"] = tname
+                entry["matches_with_shots"].add(mid)
+                entry["shots"] += 1
+                entry["shots_in_box"] += int(in_box)
+                entry["shots_outside_box"] += int(not in_box)
+                entry["goals"] += int(is_goal)
+                entry["xG"] += xg
 
-                    flat_stats = {}
-                    for grp in safe_list(pdata, "stats"):
-                        grp_stats = safe_get(grp, "stats", default={})
-                        if isinstance(grp_stats, dict):
-                            for k, v in grp_stats.items():
-                                flat_stats[k] = safe_get(v, "stat", "value", default=0)
-
-                    entry = players_agg.setdefault(
-                        pid,
-                        {
-                            "id": pid,
-                            "player_name": pdata.get("name") or "Unknown",
-                            "team_title": team_name,
-                            "position": pos_mapped,
-                            "games": 0,
-                            "time": 0,
-                            "goals": 0,
-                            "xG": 0.0,
-                            "shots": 0,
-                            "assists": 0,
-                            "xA": 0.0,
-                            "key_passes": 0,
-                        },
-                    )
-                    mins = float(flat_stats.get("minutes_played") or 0)
-                    if mins > 0:
-                        entry["games"] += 1
-                        entry["time"] += int(mins)
-                        entry["goals"] += int(flat_stats.get("goals") or 0)
-                        entry["xG"] += float(
-                            flat_stats.get("expected_goals") or 0
-                        )
-                        entry["shots"] += int(flat_stats.get("total_shots") or 0)
-                        entry["assists"] += int(flat_stats.get("assists") or 0)
-                        entry["xA"] += float(
-                            flat_stats.get("expected_assists") or 0
-                        )
-                        entry["key_passes"] += int(
-                            flat_stats.get("chances_created") or 0
-                        )
-
-        team_last_n_matches = {}
-        for team, mids in team_last_n_ids.items():
-            rows = [match_records[m] for m in mids if m in match_records]
-            team_last_n_matches[team] = pd.DataFrame(rows)
+        players_rows = []
+        for row in player_agg.values():
+            players_rows.append({
+                "player_id": row["player_id"],
+                "player_name": row["player_name"],
+                "team": row["team"],
+                "matches_with_shots": len(row["matches_with_shots"]),
+                "shots": row["shots"],
+                "shots_in_box": row["shots_in_box"],
+                "shots_outside_box": row["shots_outside_box"],
+                "in_box_pct": round(100.0 * row["shots_in_box"] / row["shots"], 1)
+                if row["shots"]
+                else 0.0,
+                "goals": row["goals"],
+                "xG": round(row["xG"], 2),
+            })
 
         return {
-            "playersData": list(players_agg.values()),
-            "recentMatchIds": set(match_ids),
-            "results": pd.DataFrame(list(match_records.values())),
-            "teamLastN": team_last_n_matches,
-            "allPlayerShots": all_player_shots,
+            "players_df": pd.DataFrame(players_rows),
+            "shots_df": pd.DataFrame(shot_rows),
+            "fixtures_df": df_fix[df_fix["id"].isin(recent_match_ids)],
+            "team_last_n_ids": team_last_n_ids,
         }
 
 
-# --- 3. DATA LOADERS ---
 @st.cache_data(ttl=1800, show_spinner=False)
-def load_match_data(season_year=2026, window=5):
-    return run_async(fetch_recent_league_data_with_shots(season_year, window))
+def load_data(key: str, season: int, window: int, league_override: str):
+    return run_async(
+        fetch_recent_pitchapi_data(key, season, window, league_override)
+    )
 
 
-status_box = st.empty()
-status_box.info(
-    f"Fetching Premier League fixtures and last {gw_window} matches per team..."
-)
+data = load_data(api_key, selected_season, gw_window, league_id_override)
 
-try:
-    data = load_match_data(selected_season, gw_window)
-except Exception as e:
-    status_box.empty()
-    st.error(f"Error fetching match data: {e}")
-    data = None
-else:
-    status_box.empty()
-
-if not data:
-    st.info("No data available for the selected parameters.")
-elif "_error" in data:
+if "_error" in data:
     st.warning(data["_error"])
-    st.info("No data available for the selected parameters.")
-else:
-    recent_match_ids = data.get("recentMatchIds", set())
-    all_player_shots = data.get("allPlayerShots", {})
+    st.stop()
 
-    tab1, tab2, tab3 = st.tabs([
-        "⚽ Player Metrics",
-        "🎯 Recent Shot Maps & Zones",
-        "🛡️ Recent Team xGA",
-    ])
+df_players = data["players_df"]
+df_shots = data["shots_df"]
 
-    # ==========================================
-    # TAB 1: PLAYER METRICS & FILTERS
-    # ==========================================
-    with tab1:
-        df_players = pd.DataFrame(data.get("playersData", []))
+tab1, tab2, tab3 = st.tabs([
+    "🎯 Shots In Box Leaderboard",
+    "🗺️ Player Shot Map",
+    "📋 Recent Team Matches",
+])
 
-        if df_players.empty:
-            st.warning("No player match data returned for this window.")
-        else:
-            numeric_cols = [
-                "games",
-                "time",
-                "goals",
-                "xG",
-                "shots",
-                "assists",
-                "xA",
-                "key_passes",
+with tab1:
+    if df_players.empty:
+        st.info("No shot data returned for this window.")
+    else:
+        search = st.text_input("Filter player (e.g. Haaland)", "")
+        view = df_players.copy()
+        if search.strip():
+            view = view[
+                view["player_name"].str.contains(search.strip(), case=False, na=False)
             ]
+        view = view.sort_values(["shots_in_box", "shots"], ascending=False)
+        st.dataframe(view, use_container_width=True, hide_index=True)
+
+with tab2:
+    if df_shots.empty:
+        st.info("No shots available to plot.")
+    else:
+        player_names = sorted(df_shots["player_name"].dropna().unique().tolist())
+        default_idx = next(
+            (i for i, n in enumerate(player_names) if "haaland" in n.lower()), 0
+        )
+        chosen = st.selectbox("Select Player", player_names, index=default_idx)
+        p_shots = df_shots[df_shots["player_name"] == chosen]
+
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Shots in Box", int(p_shots["in_box"].sum()))
+        c2.metric("Shots Outside Box", int((~p_shots["in_box"]).sum()))
+        c3.metric("Total Shots", len(p_shots))
+
+        fig = px.scatter(
+            p_shots,
+            x="X",
+            y="Y",
+            color="zone",
+            size="xG",
+            hover_data=["date", "result", "minute", "xG"],
+            title=f"{chosen} — Last {gw_window} Team Matches Shot Locations",
+        )
+        fig.update_xaxes(range=[0.5, 1.05])
+        fig.update_yaxes(range=[0, 1])
+        st.plotly_chart(fig, use_container_width=True)
+
+with tab3:
+    st.dataframe(
+        data["fixtures_df"].sort_values("datetime", ascending=False),
+        use_container_width=True,
+        hide_index=True,
+    )
