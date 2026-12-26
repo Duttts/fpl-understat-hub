@@ -1,6 +1,4 @@
 streamlit
 pandas
 plotly
-understat
 aiohttp
-beautifulsoup4
