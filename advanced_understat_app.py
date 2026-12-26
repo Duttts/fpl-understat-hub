@@ -131,9 +131,12 @@ async def resolve_premier_league_id(
     for lg in leagues:
         if not isinstance(lg, dict):
             continue
-        name = str(lg.get("name") or "").lower()
-        country = str(lg.get("country") or "").lower()
-        if "premier league" in name and ("england" in country or not country):
+        name = str(lg.get("name") or "").strip().lower()
+        country = str(lg.get("country") or "").strip().lower()
+        country_code = str(lg.get("country_code") or "").strip().upper()
+        if name == "premier league" and (
+            country in {"england", "united kingdom"} or country_code in {"ENG", "GB"}
+        ):
             return str(lg.get("id"))
     return None
 
