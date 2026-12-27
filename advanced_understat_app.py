@@ -2,6 +2,7 @@ import asyncio
 import os
 
 import aiohttp
+import numpy as np
 import pandas as pd
 import plotly.express as px
 import streamlit as st
@@ -16,19 +17,19 @@ st.set_page_config(
 st.title("📊 Recent Form Hub")
 st.markdown(
     "Analyze **per-player shot volume, inside-vs-outside-the-box attempts**, "
-    "and team form based on **each team's last N completed matches** via PitchAPI."
+    "team form, and **historical backtests** based on **each team's last N completed matches** via PitchAPI."
 )
 
 # --- 2. SIDEBAR CONFIG ---
 CURRENT_SEASON_START = 2026
 API_BASE = "https://api.pitchapi.dev/v1"
 
-env_key = os.getenv("PITCHAPI_API_KEY", "")
+env_key = os.getenv("PITCHAPI_API_KEY", "") or st.secrets.get("PITCHAPI_API_KEY", "")
 api_key = st.sidebar.text_input(
     "PitchAPI Key (X-API-KEY)",
     value=env_key,
     type="password",
-    help="Set PITCHAPI_API_KEY in your environment or paste your pk_live_ key here.",
+    help="Set PITCHAPI_API_KEY in env/Streamlit Secrets or paste your pk_live_ key here.",
 )
 
 selected_season = st.sidebar.selectbox(
@@ -141,6 +142,15 @@ async def resolve_premier_league_id(
     return None
 
 
+def assign_approximate_gws(df_fix: pd.DataFrame) -> pd.DataFrame:
+    """Assigns sequential GW numbers (1..N) based on match chronological order."""
+    out = df_fix.copy().sort_values(["datetime", "id"]).reset_index(drop=True)
+    n_teams = max(1, len(set(out["home_team"]).union(set(out["away_team"]))))
+    matches_per_gw = max(1, n_teams // 2)
+    out["gw"] = (np.arange(len(out)) // matches_per_gw) + 1
+    return out
+
+
 async def fetch_recent_pitchapi_data(
     api_key_val: str,
     season_year: int,
@@ -148,7 +158,9 @@ async def fetch_recent_pitchapi_data(
     override_league_id: str = "",
 ):
     if not api_key_val.strip():
-        return {"_error": "Missing PitchAPI key. Enter it in the sidebar or PITCHAPI_API_KEY."}
+        return {
+            "_error": "Missing PitchAPI key. Enter it in the sidebar or PITCHAPI_API_KEY."
+        }
 
     headers = {
         "X-API-KEY": api_key_val.strip(),
@@ -189,8 +201,12 @@ async def fetch_recent_pitchapi_data(
                 continue
             home_obj = m.get("home_team") or m.get("home") or {}
             away_obj = m.get("away_team") or m.get("away") or {}
-            home_name = home_obj.get("name") if isinstance(home_obj, dict) else str(home_obj)
-            away_name = away_obj.get("name") if isinstance(away_obj, dict) else str(away_obj)
+            home_name = (
+                home_obj.get("name") if isinstance(home_obj, dict) else str(home_obj)
+            )
+            away_name = (
+                away_obj.get("name") if isinstance(away_obj, dict) else str(away_obj)
+            )
             if not home_name or not away_name:
                 continue
             fixtures.append({
@@ -207,7 +223,7 @@ async def fetch_recent_pitchapi_data(
 
         df_fix = pd.DataFrame(fixtures)
         df_fix["datetime"] = pd.to_datetime(df_fix["datetime"], errors="coerce")
-        df_fix = df_fix.sort_values("datetime")
+        df_fix = assign_approximate_gws(df_fix)
 
         all_teams = set(df_fix["home_team"]).union(set(df_fix["away_team"]))
         recent_match_ids = set()
@@ -221,19 +237,22 @@ async def fetch_recent_pitchapi_data(
             team_last_n_ids[team] = ids
             recent_match_ids.update(ids)
 
+        # Fetch shots for ALL played matches in the season so historical backtests
+        # have zero lookahead gaps (capped gently by request concurrency).
+        all_match_ids = df_fix["id"].tolist()
         match_lookup = df_fix.set_index("id").to_dict("index")
-        ordered_ids = sorted(recent_match_ids)
 
         shot_tasks = [
             fetch_json(session, f"/matches/{mid}/shots", headers, sem)
-            for mid in ordered_ids
+            for mid in all_match_ids
         ]
         shot_results = await asyncio.gather(*shot_tasks, return_exceptions=True)
 
         shot_rows = []
+        match_player_rows = []
         player_agg = {}
 
-        for mid, res in zip(ordered_ids, shot_results):
+        for mid, res in zip(all_match_ids, shot_results):
             if isinstance(res, Exception) or not isinstance(res, tuple):
                 continue
             m_status, m_body = res
@@ -242,13 +261,20 @@ async def fetch_recent_pitchapi_data(
 
             shots = _extract_shots_list(_unwrap_data(m_body))
             meta = match_lookup.get(mid, {})
+            match_gw = int(meta.get("gw") or 0)
+            match_dt = meta.get("datetime")
+            is_recent = mid in recent_match_ids
+
+            per_match_players = {}
 
             for s in shots:
                 player_obj = s.get("player") if isinstance(s.get("player"), dict) else {}
                 team_obj = s.get("team") if isinstance(s.get("team"), dict) else {}
 
                 pid = str(s.get("player_id") or player_obj.get("id") or "")
-                pname = str(s.get("player_name") or player_obj.get("name") or "Unknown")
+                pname = str(
+                    s.get("player_name") or player_obj.get("name") or "Unknown"
+                )
                 tname = str(s.get("team_name") or team_obj.get("name") or "")
 
                 raw_x = float(s.get("x") or 0.0)
@@ -259,12 +285,16 @@ async def fetch_recent_pitchapi_data(
                 in_box = zone != "Outside Box"
 
                 xg = float(s.get("xg") or s.get("expected_goals") or 0.0)
-                event_type = str(s.get("outcome") or s.get("event_type") or s.get("result") or "")
+                event_type = str(
+                    s.get("outcome") or s.get("event_type") or s.get("result") or ""
+                )
                 is_goal = event_type.lower() == "goal"
 
                 shot_rows.append({
                     "shot_id": str(s.get("id") or ""),
                     "match_id": mid,
+                    "gw": match_gw,
+                    "is_recent": is_recent,
                     "player_id": pid,
                     "player_name": pname,
                     "team": tname,
@@ -275,17 +305,19 @@ async def fetch_recent_pitchapi_data(
                     "xG": xg,
                     "result": "Goal" if is_goal else (event_type or "Shot"),
                     "minute": s.get("minute") or 0,
-                    "date": str(meta.get("datetime") or "")[:10],
+                    "date": str(match_dt or "")[:10],
                 })
 
                 key = pid or pname
-                entry = player_agg.setdefault(
+                mp = per_match_players.setdefault(
                     key,
                     {
+                        "match_id": mid,
+                        "gw": match_gw,
+                        "datetime": match_dt,
                         "player_id": pid,
                         "player_name": pname,
                         "team": tname,
-                        "matches_with_shots": set(),
                         "shots": 0,
                         "shots_in_box": 0,
                         "shots_outside_box": 0,
@@ -293,14 +325,39 @@ async def fetch_recent_pitchapi_data(
                         "xG": 0.0,
                     },
                 )
-                if tname and not entry["team"]:
-                    entry["team"] = tname
-                entry["matches_with_shots"].add(mid)
-                entry["shots"] += 1
-                entry["shots_in_box"] += int(in_box)
-                entry["shots_outside_box"] += int(not in_box)
-                entry["goals"] += int(is_goal)
-                entry["xG"] += xg
+                if tname and not mp["team"]:
+                    mp["team"] = tname
+                mp["shots"] += 1
+                mp["shots_in_box"] += int(in_box)
+                mp["shots_outside_box"] += int(not in_box)
+                mp["goals"] += int(is_goal)
+                mp["xG"] += xg
+
+                if is_recent:
+                    entry = player_agg.setdefault(
+                        key,
+                        {
+                            "player_id": pid,
+                            "player_name": pname,
+                            "team": tname,
+                            "matches_with_shots": set(),
+                            "shots": 0,
+                            "shots_in_box": 0,
+                            "shots_outside_box": 0,
+                            "goals": 0,
+                            "xG": 0.0,
+                        },
+                    )
+                    if tname and not entry["team"]:
+                        entry["team"] = tname
+                    entry["matches_with_shots"].add(mid)
+                    entry["shots"] += 1
+                    entry["shots_in_box"] += int(in_box)
+                    entry["shots_outside_box"] += int(not in_box)
+                    entry["goals"] += int(is_goal)
+                    entry["xG"] += xg
+
+            match_player_rows.extend(per_match_players.values())
 
         players_rows = []
         for row in player_agg.values():
@@ -312,9 +369,11 @@ async def fetch_recent_pitchapi_data(
                 "shots": row["shots"],
                 "shots_in_box": row["shots_in_box"],
                 "shots_outside_box": row["shots_outside_box"],
-                "in_box_pct": round(100.0 * row["shots_in_box"] / row["shots"], 1)
-                if row["shots"]
-                else 0.0,
+                "in_box_pct": (
+                    round(100.0 * row["shots_in_box"] / row["shots"], 1)
+                    if row["shots"]
+                    else 0.0
+                ),
                 "goals": row["goals"],
                 "xG": round(row["xG"], 2),
             })
@@ -322,9 +381,122 @@ async def fetch_recent_pitchapi_data(
         return {
             "players_df": pd.DataFrame(players_rows),
             "shots_df": pd.DataFrame(shot_rows),
+            "match_players_df": pd.DataFrame(match_player_rows),
             "fixtures_df": df_fix[df_fix["id"].isin(recent_match_ids)],
+            "all_fixtures_df": df_fix,
             "team_last_n_ids": team_last_n_ids,
         }
+
+
+def run_box_shot_backtest(
+    match_players_df: pd.DataFrame,
+    lookback_matches: int,
+    horizon_gws: int,
+    top_k: int,
+    goal_pts: float = 4.0,
+    fpl_df: pd.DataFrame | None = None,
+):
+    """Point-in-time backtest: trailing N-match box shots at GW t vs forward H-GW returns."""
+    if match_players_df.empty:
+        return pd.DataFrame(), pd.DataFrame()
+
+    mp = match_players_df.copy()
+    mp["gw"] = pd.to_numeric(mp["gw"], errors="coerce")
+    mp = mp.dropna(subset=["gw"])
+    mp["gw"] = mp["gw"].astype(int)
+
+    # Build per-GW player scoring table (FPL CSV if provided, else goal-points proxy)
+    if fpl_df is not None and not fpl_df.empty:
+        fpl_clean = fpl_df.copy()
+        fpl_clean["gw"] = pd.to_numeric(fpl_clean["gw"], errors="coerce")
+        fpl_clean["points"] = pd.to_numeric(fpl_clean["points"], errors="coerce")
+        fpl_clean = fpl_clean.dropna(subset=["gw", "points"])
+        fpl_clean["gw"] = fpl_clean["gw"].astype(int)
+        fpl_clean["key"] = fpl_clean["player_name"].astype(str).str.strip().str.lower()
+        gw_pts_lookup = (
+            fpl_clean.groupby(["key", "gw"])["points"].sum().to_dict()
+        )
+        use_fpl = True
+    else:
+        mp["proxy_pts"] = mp["goals"] * goal_pts
+        mp["key"] = mp["player_name"].astype(str).str.strip().str.lower()
+        gw_pts_lookup = (
+            mp.groupby(["key", "gw"])["proxy_pts"].sum().to_dict()
+        )
+        use_fpl = False
+
+    gws = sorted(mp["gw"].unique().tolist())
+    summary_rows = []
+    snapshot_rows = []
+
+    for cutoff_gw in gws:
+        future_gws = [g for g in range(cutoff_gw + 1, cutoff_gw + 1 + horizon_gws)]
+        if not future_gws or max(future_gws) > max(gws):
+            continue
+
+        # Strictly past matches up to cutoff_gw, trailing N per player
+        past = mp[mp["gw"] <= cutoff_gw].sort_values(["gw", "match_id"])
+        trailing = past.groupby("player_name", as_index=False).tail(lookback_matches)
+
+        feat = (
+            trailing.groupby(["player_name", "team"], as_index=False)
+            .agg(
+                trailing_ibox_shots=("shots_in_box", "sum"),
+                trailing_shots=("shots", "sum"),
+                trailing_xg=("xG", "sum"),
+            )
+        )
+        if len(feat) < max(top_k, 5):
+            continue
+
+        feat["key"] = feat["player_name"].astype(str).str.strip().str.lower()
+        feat["forward_pts"] = feat["key"].apply(
+            lambda k: sum(gw_pts_lookup.get((k, g), 0.0) for g in future_gws)
+        )
+        feat["forward_goals"] = feat["player_name"].apply(
+            lambda p: mp[
+                (mp["player_name"] == p) & (mp["gw"].isin(future_gws))
+            ]["goals"].sum()
+        )
+
+        # Spearman rank correlation (pure pandas, no scipy needed)
+        corr = feat["trailing_ibox_shots"].rank().corr(feat["forward_pts"].rank())
+        if pd.isna(corr):
+            corr = 0.0
+
+        top_box = feat.sort_values(
+            ["trailing_ibox_shots", "trailing_xg"], ascending=False
+        ).head(top_k)
+        top_actual = set(
+            feat.sort_values("forward_pts", ascending=False).head(top_k)["player_name"]
+        )
+        hit_rate = (
+            top_box["player_name"].isin(top_actual).mean() * 100.0
+            if not top_box.empty
+            else 0.0
+        )
+
+        summary_rows.append({
+            "cutoff_gw": cutoff_gw,
+            "horizon_gws": horizon_gws,
+            "spearman_corr": round(float(corr), 3),
+            f"top_{top_k}_hit_rate_pct": round(float(hit_rate), 1),
+            f"top_{top_k}_avg_fwd_pts": round(float(top_box["forward_pts"].mean()), 2),
+            "metric_source": "FPL CSV" if use_fpl else f"Goals x {goal_pts:g}",
+        })
+
+        for _, r in top_box.iterrows():
+            snapshot_rows.append({
+                "cutoff_gw": cutoff_gw,
+                "player_name": r["player_name"],
+                "team": r["team"],
+                "trailing_ibox_shots": int(r["trailing_ibox_shots"]),
+                "forward_pts": round(float(r["forward_pts"]), 2),
+                "forward_goals": int(r["forward_goals"]),
+                "hit_top_k": r["player_name"] in top_actual,
+            })
+
+    return pd.DataFrame(summary_rows), pd.DataFrame(snapshot_rows)
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
@@ -342,11 +514,13 @@ if "_error" in data:
 
 df_players = data["players_df"]
 df_shots = data["shots_df"]
+df_match_players = data.get("match_players_df", pd.DataFrame())
 
-tab1, tab2, tab3 = st.tabs([
+tab1, tab2, tab3, tab4 = st.tabs([
     "🎯 Shots In Box Leaderboard",
     "🗺️ Player Shot Map",
     "📋 Recent Team Matches",
+    "⏪ Backtest (Box Shots vs Future Points)",
 ])
 
 with tab1:
@@ -366,12 +540,13 @@ with tab2:
     if df_shots.empty:
         st.info("No shots available to plot.")
     else:
-        player_names = sorted(df_shots["player_name"].dropna().unique().tolist())
+        recent_shots = df_shots[df_shots["is_recent"]] if "is_recent" in df_shots else df_shots
+        player_names = sorted(recent_shots["player_name"].dropna().unique().tolist())
         default_idx = next(
             (i for i, n in enumerate(player_names) if "haaland" in n.lower()), 0
         )
         chosen = st.selectbox("Select Player", player_names, index=default_idx)
-        p_shots = df_shots[df_shots["player_name"] == chosen]
+        p_shots = recent_shots[recent_shots["player_name"] == chosen]
 
         c1, c2, c3 = st.columns(3)
         c1.metric("Shots in Box", int(p_shots["in_box"].sum()))
@@ -397,3 +572,74 @@ with tab3:
         use_container_width=True,
         hide_index=True,
     )
+
+with tab4:
+    st.subheader("Historical Backtest: Trailing In-Box Shots → Next N GWs")
+    st.caption(
+        "Uses only matches strictly before each cutoff GW (no lookahead). "
+        "By default, future returns use goal points as a proxy; optionally upload an FPL CSV with columns `player_name,gw,points`."
+    )
+
+    c1, c2, c3, c4 = st.columns(4)
+    horizon_gws = c1.slider("Forward Horizon (GWs)", min_value=1, max_value=6, value=3)
+    top_k = c2.slider("Top-K Shooters", min_value=5, max_value=25, value=10)
+    goal_pts = c3.number_input("Proxy Goal Pts", min_value=1.0, max_value=10.0, value=4.0, step=0.5)
+    fpl_upload = c4.file_uploader("Optional FPL Points CSV", type=["csv"])
+
+    fpl_df = None
+    if fpl_upload is not None:
+        try:
+            fpl_df = pd.read_csv(fpl_upload)
+            required = {"player_name", "gw", "points"}
+            if not required.issubset(fpl_df.columns):
+                st.warning(f"CSV must include columns: {sorted(required)}")
+                fpl_df = None
+        except Exception as e:
+            st.warning(f"Could not read CSV: {e}")
+            fpl_df = None
+
+    summary_df, snap_df = run_box_shot_backtest(
+        df_match_players,
+        lookback_matches=gw_window,
+        horizon_gws=horizon_gws,
+        top_k=top_k,
+        goal_pts=goal_pts,
+        fpl_df=fpl_df,
+    )
+
+    if summary_df.empty:
+        st.info("Not enough completed GWs in this season yet to run a multi-GW backtest.")
+    else:
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Avg Spearman Rank Corr", f"{summary_df['spearman_corr'].mean():.3f}")
+        m2.metric(
+            f"Avg Top-{top_k} Hit Rate",
+            f"{summary_df[f'top_{top_k}_hit_rate_pct'].mean():.1f}%",
+        )
+        m3.metric(
+            f"Avg Forward Pts (Top {top_k})",
+            f"{summary_df[f'top_{top_k}_avg_fwd_pts'].mean():.2f}",
+        )
+
+        fig_corr = px.line(
+            summary_df,
+            x="cutoff_gw",
+            y="spearman_corr",
+            markers=True,
+            title=f"Spearman Correlation: Trailing {gw_window}-Match Box Shots vs Next {horizon_gws} GWs",
+        )
+        st.plotly_chart(fig_corr, use_container_width=True)
+
+        st.markdown("**Cutoff-by-Cutoff Summary**")
+        st.dataframe(summary_df, use_container_width=True, hide_index=True)
+
+        if not snap_df.empty:
+            cutoffs = sorted(snap_df["cutoff_gw"].unique().tolist(), reverse=True)
+            chosen_gw = st.selectbox("Inspect Historical Snapshot at Cutoff GW", cutoffs)
+            st.dataframe(
+                snap_df[snap_df["cutoff_gw"] == chosen_gw].sort_values(
+                    "trailing_ibox_shots", ascending=False
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
