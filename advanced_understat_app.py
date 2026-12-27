@@ -527,13 +527,33 @@ with tab1:
     if df_players.empty:
         st.info("No shot data returned for this window.")
     else:
-        search = st.text_input("Filter player (e.g. Haaland)", "")
         view = df_players.copy()
+        view["xg_per_shot"] = (
+            view["xG"] / view["shots"].replace(0, pd.NA)
+        ).fillna(0.0).round(3)
+
+        c1, c2, c3, c4 = st.columns([2, 1, 1, 1])
+        search = c1.text_input("Filter player (e.g. Haaland)", "")
+        min_ibox = c2.slider("Min Shots in Box", min_value=0, max_value=20, value=0)
+        min_xg = c3.number_input("Min Total xG", min_value=0.0, max_value=10.0, value=0.0, step=0.2)
+        min_xg_ps = c4.number_input("Min xG per Shot", min_value=0.0, max_value=1.0, value=0.0, step=0.05)
+
         if search.strip():
             view = view[
                 view["player_name"].str.contains(search.strip(), case=False, na=False)
             ]
-        view = view.sort_values(["shots_in_box", "shots"], ascending=False)
+        view = view[
+            (view["shots_in_box"] >= min_ibox)
+            & (view["xG"] >= min_xg)
+            & (view["xg_per_shot"] >= min_xg_ps)
+        ]
+
+        sort_by = st.selectbox(
+            "Sort by",
+            options=["shots_in_box", "xG", "xg_per_shot", "goals", "shots"],
+            index=0,
+        )
+        view = view.sort_values([sort_by, "xG"], ascending=False)
         st.dataframe(view, use_container_width=True, hide_index=True)
 
 with tab2:
