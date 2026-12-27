@@ -684,8 +684,10 @@ with tab4:
         st.dataframe(summary_df, use_container_width=True, hide_index=True)
 
         if not snap_df.empty:
+            st.session_state.setdefault("hidden_snap_players", set())
+
             cutoffs = sorted(snap_df["cutoff_gw"].unique().tolist(), reverse=True)
-            s_col1, s_col2 = st.columns([2, 1])
+            s_col1, s_col2, s_col3 = st.columns([2, 1, 1])
             chosen_gw = s_col1.selectbox(
                 "Inspect Historical Snapshot at Cutoff GW", cutoffs
             )
@@ -696,10 +698,44 @@ with tab4:
                 value=0.0,
                 step=0.05,
             )
+            if s_col3.button("Reset hidden", key=f"reset_snap_{chosen_gw}", use_container_width=True):
+                st.session_state["hidden_snap_players"] = {
+                    item
+                    for item in st.session_state["hidden_snap_players"]
+                    if item[0] != chosen_gw
+                }
+                st.rerun()
+
+            hidden_for_gw = {
+                name
+                for gw, name in st.session_state["hidden_snap_players"]
+                if gw == chosen_gw
+            }
 
             snap_view = snap_df[
                 (snap_df["cutoff_gw"] == chosen_gw)
                 & (snap_df["trailing_xg_per_shot"] >= min_snap_xg_ps)
-            ].sort_values("trailing_ibox_shots", ascending=False)
+                & (~snap_df["player_name"].isin(hidden_for_gw))
+            ].sort_values("trailing_ibox_shots", ascending=False).copy()
 
-            st.dataframe(snap_view, use_container_width=True, hide_index=True)
+            snap_view.insert(0, "hide", False)
+            readonly_cols = [c for c in snap_view.columns if c != "hide"]
+
+            edited = st.data_editor(
+                snap_view,
+                use_container_width=True,
+                hide_index=True,
+                disabled=readonly_cols,
+                column_config={
+                    "hide": st.column_config.CheckboxColumn("Hide", default=False),
+                    "hit_top_k": st.column_config.CheckboxColumn("hit_top_k"),
+                },
+                key=f"snap_editor_{chosen_gw}_{min_snap_xg_ps}_{len(hidden_for_gw)}",
+            )
+
+            newly_hidden = set(edited.loc[edited["hide"], "player_name"])
+            if newly_hidden:
+                st.session_state["hidden_snap_players"].update(
+                    (chosen_gw, name) for name in newly_hidden
+                )
+                st.rerun()
