@@ -127,15 +127,29 @@ async def fetch_json(
     headers: dict,
     sem: asyncio.Semaphore,
     params: dict | None = None,
+    retries: int = 3,
 ):
     url = f"{API_BASE}{path}"
-    async with sem:
-        async with session.get(url, headers=headers, params=params) as resp:
+    for attempt in range(retries + 1):
+        async with sem:
             try:
-                body = await resp.json()
-            except Exception:
-                body = None
-            return resp.status, body
+                async with session.get(url, headers=headers, params=params) as resp:
+                    status = resp.status
+                    try:
+                        body = await resp.json()
+                    except Exception:
+                        text = await resp.text()
+                        body = {"_raw_text": text[:300]}
+            except Exception as exc:
+                if attempt < retries:
+                    await asyncio.sleep(0.6 * (2**attempt))
+                    continue
+                return "EXC", {"error": str(exc)}
+
+        if status in (429, 500, 502, 503, 504) and attempt < retries:
+            await asyncio.sleep(1.0 * (2**attempt))
+            continue
+        return status, body
 
 
 async def resolve_premier_league_id(
@@ -199,6 +213,14 @@ def _player_key(pid: str, pname: str, team: str) -> str:
     return f"{clean_name}::{clean_team}" if clean_team else (pid or clean_name)
 
 
+def _extract_error_detail(body) -> str:
+    if isinstance(body, dict):
+        return str(
+            body.get("error") or body.get("message") or body.get("_raw_text") or ""
+        )[:120]
+    return ""
+
+
 async def fetch_recent_pitchapi_data(
     api_key_val: str,
     season_year: int,
@@ -214,9 +236,9 @@ async def fetch_recent_pitchapi_data(
         "X-API-KEY": api_key_val.strip(),
         "Accept": "application/json",
     }
-    timeout = aiohttp.ClientTimeout(total=45, connect=8, sock_read=20)
-    connector = aiohttp.TCPConnector(limit=8)
-    sem = asyncio.Semaphore(6)
+    timeout = aiohttp.ClientTimeout(total=60, connect=10, sock_read=25)
+    connector = aiohttp.TCPConnector(limit=4)
+    sem = asyncio.Semaphore(2)
 
     async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
         league_id = override_league_id.strip() or await resolve_premier_league_id(
@@ -236,7 +258,10 @@ async def fetch_recent_pitchapi_data(
             params={"season": season_str, "status": "played"},
         )
         if status != 200:
-            return {"_error": f"PitchAPI matches request failed (HTTP {status})."}
+            detail = _extract_error_detail(body)
+            return {
+                "_error": f"PitchAPI matches request failed (HTTP {status}). {detail}".strip()
+            }
 
         data = _unwrap_data(body)
         matches_raw = data.get("matches") if isinstance(data, dict) else data
@@ -300,6 +325,7 @@ async def fetch_recent_pitchapi_data(
         match_player_rows = []
         player_agg = {}
         diagnostics = []
+        raw_samples = {}
 
         for mid, res in zip(all_match_ids, shot_results):
             meta = match_lookup.get(mid, {})
@@ -314,6 +340,7 @@ async def fetch_recent_pitchapi_data(
                     "is_recent": is_recent,
                     "status": "EXC",
                     "shots_count": 0,
+                    "detail": str(res)[:120] if isinstance(res, Exception) else "Unexpected response tuple",
                 })
                 continue
 
@@ -326,7 +353,10 @@ async def fetch_recent_pitchapi_data(
                     "is_recent": is_recent,
                     "status": m_status,
                     "shots_count": 0,
+                    "detail": _extract_error_detail(m_body),
                 })
+                if is_recent:
+                    raw_samples[mid] = m_body
                 continue
 
             shots = _extract_shots_list(_unwrap_data(m_body))
@@ -337,7 +367,10 @@ async def fetch_recent_pitchapi_data(
                 "is_recent": is_recent,
                 "status": m_status,
                 "shots_count": len(shots),
+                "detail": "Empty/unrecognized payload" if len(shots) == 0 else "",
             })
+            if len(shots) == 0 and is_recent:
+                raw_samples[mid] = m_body
 
             match_gw = int(meta.get("gw") or 0)
             match_dt = meta.get("datetime")
@@ -459,6 +492,7 @@ async def fetch_recent_pitchapi_data(
             "fixtures_df": df_fix[df_fix["id"].isin(recent_match_ids)],
             "all_fixtures_df": df_fix,
             "diagnostics_df": pd.DataFrame(diagnostics),
+            "raw_samples": raw_samples,
             "team_last_n_ids": team_last_n_ids,
         }
 
@@ -591,14 +625,17 @@ df_players = data["players_df"]
 df_shots = data["shots_df"]
 df_match_players = data.get("match_players_df", pd.DataFrame())
 df_diag = data.get("diagnostics_df", pd.DataFrame())
+raw_samples = data.get("raw_samples", {})
 
 if not df_diag.empty:
     recent_diag = df_diag[df_diag["is_recent"]]
-    bad_recent = recent_diag[(recent_diag["status"] != 200) | (recent_diag["shots_count"] == 0)]
-    if not bad_recent.empty:
+    failed_recent = recent_diag[recent_diag["status"] != 200]
+    empty_recent = recent_diag[(recent_diag["status"] == 200) & (recent_diag["shots_count"] == 0)]
+    if not failed_recent.empty or not empty_recent.empty:
         st.warning(
-            f"⚠️ {len(bad_recent)} of {len(recent_diag)} recent window matches had failed or 0-shot payloads "
-            f"(check **Fetch Diagnostics** in Tab 3). This explains missing players like Hinshelwood or low Haaland counts."
+            f"⚠️ Recent window issues: **{len(failed_recent)} failed requests**, "
+            f"**{len(empty_recent)} 200 OK with 0 shots** (out of {len(recent_diag)} matches). "
+            "Check **Fetch Diagnostics & Raw Payload Inspector** in Tab 3."
         )
 
 tab1, tab2, tab3, tab4 = st.tabs([
@@ -673,6 +710,10 @@ with tab3:
             width="stretch",
             hide_index=True,
         )
+    if raw_samples:
+        with st.expander("🔍 Inspect Raw Payload for a Failed / 0-Shot Recent Match"):
+            sample_id = st.selectbox("Choose match_id", list(raw_samples.keys()))
+            st.json(raw_samples[sample_id])
 
 with tab4:
     st.subheader("Historical Backtest: Trailing In-Box Shots → Next N GWs")
